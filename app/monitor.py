@@ -2,7 +2,7 @@ from collections import defaultdict
 import queue
 import random
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
@@ -25,7 +25,6 @@ class MonitorWorker(QThread):
     status_changed = Signal(str)
     log_message = Signal(str)
     data_updated = Signal()
-    new_posts_detected = Signal(str, str, str)  # platform_label, creator_name, post_title, (first url via separate or packed)
     new_posts_batch = Signal(list)  # list of dicts: {platform_label, creator_name, title, post_url}
     login_finished = Signal(str, bool, str)  # platform, ok, message
 
@@ -37,6 +36,9 @@ class MonitorWorker(QThread):
 
     def enqueue_check_all(self) -> None:
         self._jobs.put(("check_all", None))
+
+    def enqueue_check_due(self) -> None:
+        self._jobs.put(("check_due", None))
 
     def enqueue_check_creator(self, creator_id: int) -> None:
         self._jobs.put(("check_one", creator_id))
@@ -64,6 +66,12 @@ class MonitorWorker(QThread):
                 creator = self.db.get_creator(int(payload))
                 if creator:
                     self._check_creators([creator])
+            elif job_type == "check_due":
+                settings = self.db.get_settings()
+                global_interval = int(settings.get("check_interval_min", "15"))
+                due = self.db.get_due_creators(global_interval)
+                if due:
+                    self._check_creators(due)
             elif job_type == "check_all":
                 creators = [c for c in self.db.list_creators() if c["enabled"]]
                 if not creators:
@@ -83,7 +91,9 @@ class MonitorWorker(QThread):
         try:
             interactive_login(platform=platform, browser_channel=channel)
             msg = f"{label} 登录窗口已关闭，登录态已保存到本地。"
+            self.db.set_platform_status(platform, "valid", "已扫码保存登录态")
             self.log_message.emit(msg)
+            self.data_updated.emit()
             self.login_finished.emit(platform, True, msg)
         except Exception as exc:
             msg = f"打开 {label} 登录窗口失败: {exc}"
@@ -137,8 +147,10 @@ class MonitorWorker(QThread):
                         if not result.ok:
                             self.db.mark_creator_checked(cid, error=result.error, mark_initialized=False)
                             self.log_message.emit(f"[{label}] {name} 检查失败：{result.error}")
+                            if result.need_login:
+                                self.db.set_platform_status(platform, "expired", "需要重新扫码登录或过验证")
                         else:
-                            # First crawl establishes baseline without notification spam
+                            self.db.set_platform_status(platform, "valid", "抓取正常")
                             inserted = self.db.save_posts(
                                 creator_id=cid,
                                 posts=[p.to_dict() for p in result.posts],
@@ -168,7 +180,6 @@ class MonitorWorker(QThread):
 
                         self.data_updated.emit()
 
-                        # Polite random delay between creators to reduce anti-bot risk
                         if idx < len(group) - 1 and not self._stop_flag:
                             time.sleep(random.uniform(2.0, 4.5))
             except Exception as exc:

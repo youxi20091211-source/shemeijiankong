@@ -1,13 +1,22 @@
-import sqlite3
 from datetime import datetime
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app.config import DEFAULT_SETTINGS, get_db_path
+from app.config import DEFAULT_SETTINGS, PLATFORMS, get_db_path
 
 
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_time(value: str) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
 
 
 class Database:
@@ -15,6 +24,7 @@ class Database:
         self.db_path = db_path or get_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
+        self._migrate_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15)
@@ -31,6 +41,8 @@ class Database:
                     platform TEXT NOT NULL,
                     name TEXT NOT NULL,
                     profile_url TEXT NOT NULL UNIQUE,
+                    group_name TEXT NOT NULL DEFAULT '默认分组',
+                    check_interval_min INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     initialized INTEGER NOT NULL DEFAULT 0,
                     last_checked_at TEXT DEFAULT '',
@@ -56,12 +68,41 @@ class Database:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS platform_status (
+                    platform TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    note TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT ''
+                );
                 """
             )
             for key, value in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
+                )
+            for platform in PLATFORMS:
+                conn.execute(
+                    "INSERT OR IGNORE INTO platform_status (platform, status, note, updated_at) "
+                    "VALUES (?, 'unknown', '', '')",
+                    (platform,),
+                )
+
+    def _migrate_schema(self) -> None:
+        """Upgrade v1.x databases seamlessly without losing existing data."""
+        with self._connect() as conn:
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(creators)").fetchall()
+            }
+            if "group_name" not in cols:
+                conn.execute(
+                    "ALTER TABLE creators ADD COLUMN group_name TEXT NOT NULL DEFAULT '默认分组'"
+                )
+            if "check_interval_min" not in cols:
+                conn.execute(
+                    "ALTER TABLE creators ADD COLUMN check_interval_min INTEGER NOT NULL DEFAULT 0"
                 )
 
     # ---- Settings ----
@@ -82,19 +123,81 @@ class Database:
                     (key, str(value)),
                 )
 
-    # ---- Creators ----
-    def list_creators(self) -> List[Dict[str, Any]]:
+    # ---- Platform Login Status ----
+    def set_platform_status(self, platform: str, status: str, note: str = "") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO platform_status (platform, status, note, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(platform) DO UPDATE SET
+                    status = excluded.status,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (platform, status, note, _now_str()),
+            )
+
+    def get_platform_statuses(self) -> Dict[str, Dict[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM platform_status").fetchall()
+        result: Dict[str, Dict[str, str]] = {}
+        for p in PLATFORMS:
+            result[p] = {"platform": p, "status": "unknown", "note": "", "updated_at": ""}
+        for r in rows:
+            result[r["platform"]] = dict(r)
+        return result
+
+    # ---- Groups ----
+    def list_groups(self) -> List[str]:
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                "SELECT DISTINCT group_name FROM creators WHERE group_name != '' ORDER BY group_name"
+            ).fetchall()
+        return [r["group_name"] for r in rows]
+
+    # ---- Creators ----
+    def list_creators(
+        self, platform: str = "all", group_name: str = "all"
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if platform != "all":
+            clauses.append("c.platform = ?")
+            params.append(platform)
+        if group_name != "all":
+            clauses.append("c.group_name = ?")
+            params.append(group_name)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
                 SELECT c.*,
                        (SELECT COUNT(*) FROM updates u WHERE u.creator_id = c.id AND u.is_read = 0) AS unread_count,
                        (SELECT COUNT(*) FROM updates u WHERE u.creator_id = c.id) AS total_posts
                 FROM creators c
-                ORDER BY c.id DESC
-                """
+                {where_sql}
+                ORDER BY c.group_name ASC, c.id DESC
+                """,
+                params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_due_creators(self, global_interval_min: int) -> List[Dict[str, Any]]:
+        """Return enabled creators whose own (or global) check interval has elapsed."""
+        now = datetime.now()
+        due: List[Dict[str, Any]] = []
+        for creator in self.list_creators():
+            if not creator["enabled"]:
+                continue
+            interval = int(creator.get("check_interval_min") or 0)
+            if interval <= 0:
+                interval = max(3, int(global_interval_min))
+            last_dt = _parse_time(creator.get("last_checked_at", ""))
+            if last_dt is None or (now - last_dt).total_seconds() >= interval * 60:
+                due.append(creator)
+        return due
 
     def get_creator(self, creator_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
@@ -103,33 +206,96 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
-    def add_creator(self, platform: str, name: str, profile_url: str, enabled: bool = True) -> int:
+    def add_creator(
+        self,
+        platform: str,
+        name: str,
+        profile_url: str,
+        enabled: bool = True,
+        group_name: str = "默认分组",
+        check_interval_min: int = 0,
+    ) -> int:
+        grp = group_name.strip() or "默认分组"
+        interval = max(0, int(check_interval_min))
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO creators (platform, name, profile_url, enabled, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO creators (platform, name, profile_url, group_name, check_interval_min, enabled, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (platform, name.strip(), profile_url.strip(), 1 if enabled else 0, _now_str()),
+                (platform, name.strip(), profile_url.strip(), grp, interval, 1 if enabled else 0, _now_str()),
             )
             return int(cur.lastrowid)
 
     def update_creator(
-        self, creator_id: int, platform: str, name: str, profile_url: str, enabled: bool
+        self,
+        creator_id: int,
+        platform: str,
+        name: str,
+        profile_url: str,
+        enabled: bool,
+        group_name: str = "默认分组",
+        check_interval_min: int = 0,
     ) -> None:
+        grp = group_name.strip() or "默认分组"
+        interval = max(0, int(check_interval_min))
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE creators
-                SET platform = ?, name = ?, profile_url = ?, enabled = ?
+                SET platform = ?, name = ?, profile_url = ?, group_name = ?,
+                    check_interval_min = ?, enabled = ?
                 WHERE id = ?
                 """,
-                (platform, name.strip(), profile_url.strip(), 1 if enabled else 0, creator_id),
+                (platform, name.strip(), profile_url.strip(), grp, interval, 1 if enabled else 0, creator_id),
             )
 
     def delete_creator(self, creator_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM creators WHERE id = ?", (creator_id,))
+
+    def export_creators(self) -> List[Dict[str, Any]]:
+        """Export portable list of creators for JSON backup."""
+        rows = self.list_creators()
+        return [
+            {
+                "platform": r["platform"],
+                "name": r["name"],
+                "profile_url": r["profile_url"],
+                "group_name": r.get("group_name", "默认分组"),
+                "check_interval_min": int(r.get("check_interval_min") or 0),
+                "enabled": bool(r.get("enabled", 1)),
+            }
+            for r in rows
+        ]
+
+    def import_creators(self, items: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Import creators from JSON list, skipping duplicates by profile_url."""
+        added = 0
+        skipped = 0
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            platform = str(item.get("platform", "")).strip()
+            name = str(item.get("name", "")).strip()
+            url = str(item.get("profile_url", "")).strip()
+            if platform not in PLATFORMS or not name or not url.startswith(("http://", "https://")):
+                skipped += 1
+                continue
+            try:
+                self.add_creator(
+                    platform=platform,
+                    name=name,
+                    profile_url=url,
+                    enabled=bool(item.get("enabled", True)),
+                    group_name=str(item.get("group_name", "默认分组") or "默认分组"),
+                    check_interval_min=int(item.get("check_interval_min") or 0),
+                )
+                added += 1
+            except sqlite3.IntegrityError:
+                skipped += 1
+        return {"added": added, "skipped": skipped}
 
     def mark_creator_checked(
         self, creator_id: int, error: str = "", mark_initialized: bool = False
@@ -193,19 +359,27 @@ class Database:
                             "post_id": post_id,
                             "title": post.get("title", "（无标题）").strip() or "（无标题）",
                             "post_url": post.get("post_url", "").strip(),
+                            "cover_url": post.get("cover_url", "").strip(),
                             "detected_at": now,
                         }
                     )
         return inserted
 
     def list_updates(
-        self, platform: str = "all", unread_only: bool = False, limit: int = 200
+        self,
+        platform: str = "all",
+        group_name: str = "all",
+        unread_only: bool = False,
+        limit: int = 120,
     ) -> List[Dict[str, Any]]:
         clauses = []
         params: List[Any] = []
         if platform != "all":
             clauses.append("c.platform = ?")
             params.append(platform)
+        if group_name != "all":
+            clauses.append("c.group_name = ?")
+            params.append(group_name)
         if unread_only:
             clauses.append("u.is_read = 0")
 
@@ -215,7 +389,7 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT u.*, c.name AS creator_name, c.platform AS platform
+                SELECT u.*, c.name AS creator_name, c.platform AS platform, c.group_name AS group_name
                 FROM updates u
                 JOIN creators c ON c.id = u.creator_id
                 {where_sql}
@@ -225,6 +399,13 @@ class Database:
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_unread_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM updates WHERE is_read = 0"
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
 
     def mark_update_read(self, update_id: int) -> None:
         with self._connect() as conn:

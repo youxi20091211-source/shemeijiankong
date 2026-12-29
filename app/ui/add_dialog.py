@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -10,28 +10,35 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
 )
 
-from app.config import PLATFORMS
+from app.config import PLATFORMS, PRESET_GROUPS
 
 
 class AddCreatorDialog(QDialog):
-    def __init__(self, parent=None, creator: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        parent=None,
+        creator: Optional[Dict[str, Any]] = None,
+        existing_groups: Optional[List[str]] = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("编辑博主" if creator else "添加监控博主")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(14)
         layout.setContentsMargins(20, 20, 20, 18)
 
-        hint = QLabel("粘贴小红书或抖音博主的主页链接，程序会自动识别对应平台。")
-        hint.setStyleSheet("color: #5E5E5E; font-size: 12px;")
+        hint = QLabel("粘贴小红书或抖音博主主页链接，自动识别平台；支持自定义分组与单独轮询间隔。")
+        hint.setObjectName("CardMeta")
+        hint.setWordWrap(True)
         layout.addWidget(hint)
 
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(11)
 
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText(
@@ -46,12 +53,24 @@ class AddCreatorDialog(QDialog):
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("输入便于识别的博主昵称 / 备注")
 
+        self.group_combo = QComboBox()
+        self.group_combo.setEditable(True)
+        groups = list(dict.fromkeys(PRESET_GROUPS + (existing_groups or [])))
+        self.group_combo.addItems(groups)
+
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(0, 1440)
+        self.interval_spin.setSpecialValueText("跟随全局设置")
+        self.interval_spin.setSuffix(" 分钟")
+
         self.enabled_check = QCheckBox("启用后台定时监控")
         self.enabled_check.setChecked(True)
 
         form.addRow("主页链接：", self.url_edit)
         form.addRow("所属平台：", self.platform_combo)
         form.addRow("博主名称：", self.name_edit)
+        form.addRow("所属分组：", self.group_combo)
+        form.addRow("检查频率：", self.interval_spin)
         form.addRow("", self.enabled_check)
         layout.addLayout(form)
 
@@ -61,6 +80,8 @@ class AddCreatorDialog(QDialog):
             if idx >= 0:
                 self.platform_combo.setCurrentIndex(idx)
             self.name_edit.setText(creator.get("name", ""))
+            self.group_combo.setCurrentText(creator.get("group_name", "默认分组") or "默认分组")
+            self.interval_spin.setValue(int(creator.get("check_interval_min") or 0))
             self.enabled_check.setChecked(bool(creator.get("enabled", 1)))
 
         btn_row = QHBoxLayout()
@@ -102,5 +123,7 @@ class AddCreatorDialog(QDialog):
             "platform": self.platform_combo.currentData(),
             "name": self.name_edit.text().strip(),
             "profile_url": self.url_edit.text().strip(),
+            "group_name": self.group_combo.currentText().strip() or "默认分组",
+            "check_interval_min": self.interval_spin.value(),
             "enabled": self.enabled_check.isChecked(),
         }
