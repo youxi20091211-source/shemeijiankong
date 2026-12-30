@@ -4,8 +4,6 @@ from typing import Any, Dict
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QApplication,
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -16,7 +14,7 @@ from PySide6.QtWidgets import (
 from app.config import PLATFORMS
 
 
-def _rounded_pixmap(image_path: str, width: int, height: int, radius: int = 8) -> QPixmap:
+def _rounded_pixmap(image_path: str, width: int, height: int, radius: int = 10) -> QPixmap:
     src = QPixmap(image_path)
     if src.isNull():
         return QPixmap()
@@ -43,9 +41,14 @@ def _rounded_pixmap(image_path: str, width: int, height: int, radius: int = 8) -
 
 
 class PostCard(QFrame):
-    detail_requested = Signal(dict)
-    open_window_requested = Signal(dict)
-    mark_read_requested = Signal(int)
+    """Sleek v3.0 vertical media card for 2-column Win11 feed grid."""
+
+    play_requested = Signal(dict)
+    download_requested = Signal(dict)
+    open_local_requested = Signal(str)
+
+    THUMB_W = 410
+    THUMB_H = 216
 
     def __init__(self, item: Dict[str, Any], theme: str = "light", parent=None) -> None:
         super().__init__(parent)
@@ -54,29 +57,16 @@ class PostCard(QFrame):
         self.cover_url = item.get("cover_url", "")
         is_unread = item.get("is_read", 0) == 0
         self.setObjectName("PostCardUnread" if is_unread else "PostCard")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(14)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
 
-        # Cover thumbnail
-        self.thumb_label = QLabel()
-        self.thumb_label.setObjectName("ThumbPlaceholder")
-        self.thumb_label.setFixedSize(144, 96)
-        self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        platform_label = PLATFORMS.get(item["platform"], {}).get("label", item["platform"])
-        self.thumb_label.setText(platform_label)
-        layout.addWidget(self.thumb_label)
-
-        # Middle content
-        body = QVBoxLayout()
-        body.setSpacing(6)
-
+        # Top badge row
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
 
-        badge = QLabel(platform_label)
+        platform_label = PLATFORMS.get(item["platform"], {}).get("label", item["platform"])
         pinfo = PLATFORMS.get(item["platform"], {})
         if theme == "dark":
             bg = pinfo.get("badge_bg_dark", "#2E3440")
@@ -84,160 +74,109 @@ class PostCard(QFrame):
         else:
             bg = pinfo.get("badge_bg", "#EEF1F5")
             fg = pinfo.get("badge_fg", "#333333")
+
+        badge = QLabel(platform_label)
         badge.setStyleSheet(
-            f"background-color: {bg}; color: {fg}; border-radius: 5px; "
-            "padding: 2px 7px; font-size: 11px; font-weight: 600;"
+            f"background-color: {bg}; color: {fg}; border-radius: 6px; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 700;"
         )
         top_row.addWidget(badge)
 
+        media_type = item.get("media_type", "unknown")
+        type_text = "▶ 视频" if media_type == "video" else ("🖼 图文" if media_type == "image" else "作品")
+        t_bg = "#2A3244" if theme == "dark" else "#EDF2FA"
+        t_fg = "#93C5FD" if theme == "dark" else "#1D4ED8"
+        type_badge = QLabel(type_text)
+        type_badge.setStyleSheet(
+            f"background-color: {t_bg}; color: {t_fg}; border-radius: 6px; "
+            "padding: 2px 7px; font-size: 11px; font-weight: 600;"
+        )
+        top_row.addWidget(type_badge)
+
         group_name = item.get("group_name", "默认分组")
-        group_badge = QLabel(group_name)
-        g_bg = "#2F3542" if theme == "dark" else "#F0F2F5"
+        g_bg = "#2A2F3A" if theme == "dark" else "#F1F3F7"
         g_fg = "#B8C0CC" if theme == "dark" else "#525A65"
+        group_badge = QLabel(group_name)
         group_badge.setStyleSheet(
-            f"background-color: {g_bg}; color: {g_fg}; border-radius: 5px; "
+            f"background-color: {g_bg}; color: {g_fg}; border-radius: 6px; "
             "padding: 2px 7px; font-size: 11px;"
         )
         top_row.addWidget(group_badge)
 
-        creator_lbl = QLabel(item.get("creator_name", ""))
-        creator_lbl.setObjectName("CardMeta")
-        creator_lbl.setStyleSheet("font-weight: 600;")
-        top_row.addWidget(creator_lbl)
-
-        hint = item.get("published_hint", "")
-        if hint:
-            hint_lbl = QLabel(f"· {hint}")
-            hint_lbl.setObjectName("MutedText")
-            top_row.addWidget(hint_lbl)
-
         top_row.addStretch()
 
         if is_unread:
-            unread_lbl = QLabel("● 未读")
-            unread_lbl.setStyleSheet("color: #0067C0; font-size: 11px; font-weight: 600;")
-            if theme == "dark":
-                unread_lbl.setStyleSheet("color: #60B2FF; font-size: 11px; font-weight: 600;")
+            unread_lbl = QLabel("● 新动态")
+            unread_color = "#60B2FF" if theme == "dark" else "#0067C0"
+            unread_lbl.setStyleSheet(f"color: {unread_color}; font-size: 11px; font-weight: 700;")
             top_row.addWidget(unread_lbl)
 
-        body.addLayout(top_row)
+        layout.addLayout(top_row)
 
+        # Cover thumbnail (clickable -> play in app)
+        self.thumb_label = QLabel()
+        self.thumb_label.setObjectName("ThumbPlaceholder")
+        self.thumb_label.setFixedHeight(self.THUMB_H)
+        self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.thumb_label.setText(f"{platform_label} · 点击直接播放")
+        self.thumb_label.mousePressEvent = self._on_thumb_click
+        layout.addWidget(self.thumb_label)
+
+        # Title
         title_lbl = QLabel(item.get("title", "（无标题）"))
         title_lbl.setObjectName("CardTitle")
         title_lbl.setWordWrap(True)
-        body.addWidget(title_lbl, 1)
+        title_lbl.setMinimumHeight(38)
+        title_lbl.setMaximumHeight(44)
+        layout.addWidget(title_lbl)
 
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(8)
-        time_lbl = QLabel(f"发现于 {item.get('detected_at', '')}")
+        # Creator + time row
+        meta_row = QHBoxLayout()
+        creator_lbl = QLabel(item.get("creator_name", ""))
+        creator_lbl.setObjectName("CardMeta")
+        creator_lbl.setStyleSheet("font-weight: 600;")
+        time_lbl = QLabel(item.get("detected_at", ""))
         time_lbl.setObjectName("MutedText")
-        bottom_row.addWidget(time_lbl)
-        bottom_row.addStretch()
+        meta_row.addWidget(creator_lbl)
+        meta_row.addStretch()
+        meta_row.addWidget(time_lbl)
+        layout.addLayout(meta_row)
 
-        detail_btn = QPushButton("应用内预览")
-        detail_btn.setFixedHeight(27)
-        detail_btn.clicked.connect(lambda: self.detail_requested.emit(self.item))
+        # Action buttons row
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
 
-        open_btn = QPushButton("独立窗口查看")
-        open_btn.setObjectName("PrimaryBtn")
-        open_btn.setFixedHeight(27)
-        open_btn.clicked.connect(lambda: self.open_window_requested.emit(self.item))
+        play_text = "▶ 软件内播放" if media_type != "image" else "🖼 软件内看图"
+        self.play_btn = QPushButton(play_text)
+        self.play_btn.setObjectName("PrimaryBtn")
+        self.play_btn.setFixedHeight(32)
+        self.play_btn.clicked.connect(lambda: self.play_requested.emit(self.item))
+        btn_row.addWidget(self.play_btn, 1)
 
-        bottom_row.addWidget(detail_btn)
-        bottom_row.addWidget(open_btn)
-        body.addLayout(bottom_row)
+        local_path = item.get("local_media_path", "")
+        if local_path and Path(local_path).exists():
+            dl_btn = QPushButton("✓ 已下载 · 打开")
+            dl_btn.setObjectName("SuccessBtn")
+            dl_btn.setFixedHeight(32)
+            dl_btn.clicked.connect(lambda: self.open_local_requested.emit(local_path))
+        else:
+            dl_btn = QPushButton("⬇ 下载")
+            dl_btn.setFixedHeight(32)
+            dl_btn.clicked.connect(lambda: self.download_requested.emit(self.item))
+        self.dl_btn = dl_btn
+        btn_row.addWidget(dl_btn)
 
-        layout.addLayout(body, 1)
+        layout.addLayout(btn_row)
+
+    def _on_thumb_click(self, _event) -> None:
+        self.play_requested.emit(self.item)
 
     def set_thumbnail(self, local_path: str) -> None:
         if not local_path or not Path(local_path).exists():
             return
-        pix = _rounded_pixmap(local_path, 144, 96, 8)
+        w = max(self.THUMB_W, self.thumb_label.width())
+        pix = _rounded_pixmap(local_path, w, self.THUMB_H, 10)
         if not pix.isNull():
             self.thumb_label.setText("")
             self.thumb_label.setPixmap(pix)
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.detail_requested.emit(self.item)
-        super().mousePressEvent(event)
-
-
-class PostDetailDialog(QDialog):
-    """In-app post preview dialog so users can inspect updates without leaving the app."""
-
-    def __init__(
-        self,
-        item: Dict[str, Any],
-        thumb_path: str = "",
-        on_open_window=None,
-        parent=None,
-    ) -> None:
-        super().__init__(parent)
-        self.item = item
-        self.on_open_window = on_open_window
-        platform_label = PLATFORMS.get(item["platform"], {}).get("label", item["platform"])
-        self.setWindowTitle(f"{platform_label} · {item.get('creator_name', '')}")
-        self.setMinimumWidth(520)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 18)
-        layout.setSpacing(12)
-
-        if thumb_path and Path(thumb_path).exists():
-            cover_lbl = QLabel()
-            cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            pix = _rounded_pixmap(thumb_path, 480, 270, 10)
-            if not pix.isNull():
-                cover_lbl.setPixmap(pix)
-                layout.addWidget(cover_lbl)
-
-        meta = QLabel(
-            f"{platform_label}  |  {item.get('creator_name', '')}  |  分组：{item.get('group_name', '默认分组')}"
-        )
-        meta.setObjectName("CardMeta")
-        layout.addWidget(meta)
-
-        title_lbl = QLabel(item.get("title", "（无标题）"))
-        title_lbl.setWordWrap(True)
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; line-height: 1.4;")
-        title_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(title_lbl)
-
-        time_info = f"发现时间：{item.get('detected_at', '')}"
-        if item.get("published_hint"):
-            time_info += f"    信息：{item['published_hint']}"
-        time_lbl = QLabel(time_info)
-        time_lbl.setObjectName("MutedText")
-        layout.addWidget(time_lbl)
-
-        url_lbl = QLabel(item.get("post_url", ""))
-        url_lbl.setObjectName("MutedText")
-        url_lbl.setWordWrap(True)
-        url_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(url_lbl)
-
-        btn_row = QHBoxLayout()
-        copy_btn = QPushButton("复制链接")
-        copy_btn.clicked.connect(self._copy_url)
-        btn_row.addWidget(copy_btn)
-        btn_row.addStretch()
-
-        close_btn = QPushButton("关闭")
-        close_btn.clicked.connect(self.accept)
-        btn_row.addWidget(close_btn)
-
-        open_btn = QPushButton("独立无栏窗口查看原帖")
-        open_btn.setObjectName("PrimaryBtn")
-        open_btn.clicked.connect(self._open_window)
-        btn_row.addWidget(open_btn)
-
-        layout.addLayout(btn_row)
-
-    def _copy_url(self) -> None:
-        QApplication.clipboard().setText(self.item.get("post_url", ""))
-
-    def _open_window(self) -> None:
-        if self.on_open_window:
-            self.on_open_window(self.item)
-        self.accept()

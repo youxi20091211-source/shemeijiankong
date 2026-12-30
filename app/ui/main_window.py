@@ -14,9 +14,11 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMainWindow,
     QMenu,
@@ -33,12 +35,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import APP_VERSION, PLATFORMS, get_data_dir
+from app.config import APP_VERSION, PLATFORMS, get_data_dir, get_default_download_dir
 from app.database import Database
+from app.media_manager import open_path_in_explorer
 from app.monitor import MonitorWorker
-from app.thumb_loader import ThumbnailLoader, get_cached_thumb_path
+from app.thumb_loader import ThumbnailLoader
 from app.ui.add_dialog import AddCreatorDialog
-from app.ui.post_card import PostCard, PostDetailDialog
+from app.ui.media_player import MediaPlayerDialog
+from app.ui.post_card import PostCard
 from app.ui.styles import get_qss
 from app.viewer import open_in_app_window
 
@@ -78,8 +82,8 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"博主更新监控助手 v{APP_VERSION}")
         self.setWindowIcon(self.app_icon)
-        self.resize(1180, 740)
-        self.setMinimumSize(940, 600)
+        self.resize(1240, 780)
+        self.setMinimumSize(980, 620)
 
         self.thumb_loader = ThumbnailLoader(self)
         self.thumb_loader.loaded.connect(self._on_thumb_loaded)
@@ -91,8 +95,10 @@ class MainWindow(QMainWindow):
         self._apply_theme(self._current_theme)
 
         self._refresh_group_filters()
+        self._refresh_kpi_cards()
         self.refresh_creators_table()
         self.refresh_updates_feed()
+        self.refresh_downloads_feed()
         self._refresh_login_badges()
         self._load_settings_into_ui()
 
@@ -107,44 +113,52 @@ class MainWindow(QMainWindow):
         # Sidebar
         sidebar = QWidget()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(226)
+        sidebar.setFixedWidth(236)
         sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(10, 14, 10, 14)
-        sb_layout.setSpacing(8)
+        sb_layout.setContentsMargins(12, 14, 12, 14)
+        sb_layout.setSpacing(10)
 
+        brand = QFrame()
+        brand.setObjectName("BrandHeader")
+        brand_layout = QVBoxLayout(brand)
+        brand_layout.setContentsMargins(14, 12, 14, 12)
+        brand_layout.setSpacing(2)
         title = QLabel("博主监控助手")
         title.setObjectName("AppTitle")
         subtitle = QLabel(f"v{APP_VERSION} · 小红书 & 抖音")
         subtitle.setObjectName("AppSubtitle")
-        sb_layout.addWidget(title)
-        sb_layout.addWidget(subtitle)
+        brand_layout.addWidget(title)
+        brand_layout.addWidget(subtitle)
+        sb_layout.addWidget(brand)
 
         self.nav_list = QListWidget()
         self.nav_list.setObjectName("NavList")
-        self.nav_list.addItems(["博主管理", "最新动态", "运行日志", "程序设置"])
-        self.nav_list.setCurrentRow(1)
+        self.nav_list.addItems(
+            ["✦  最新动态", "◉  博主管理", "⬇  下载管理", "≡  运行日志", "⚙  程序设置"]
+        )
+        self.nav_list.setCurrentRow(0)
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         sb_layout.addWidget(self.nav_list, 1)
 
-        # Platform login status card in sidebar
+        # Platform login status card
         status_card = QFrame()
         status_card.setObjectName("StatusCard")
         sc_layout = QVBoxLayout(status_card)
-        sc_layout.setContentsMargins(10, 10, 10, 10)
+        sc_layout.setContentsMargins(12, 10, 12, 10)
         sc_layout.setSpacing(6)
         sc_title = QLabel("平台登录状态")
-        sc_title.setStyleSheet("font-size: 11px; font-weight: 600;")
+        sc_title.setStyleSheet("font-size: 11px; font-weight: 700;")
         sc_layout.addWidget(sc_title)
 
         self.login_status_labels: Dict[str, QLabel] = {}
         for pkey, pinfo in PLATFORMS.items():
-            lbl = QLabel(f"{pinfo['label']}：未检测")
+            lbl = QLabel(f"○ {pinfo['label']}：未检测")
             lbl.setStyleSheet("font-size: 11px;")
             self.login_status_labels[pkey] = lbl
             sc_layout.addWidget(lbl)
         sb_layout.addWidget(status_card)
 
-        self.theme_toggle_btn = QPushButton("切换深色模式")
+        self.theme_toggle_btn = QPushButton("🌙 切换深色模式")
         self.theme_toggle_btn.clicked.connect(self._on_toggle_theme)
         sb_layout.addWidget(self.theme_toggle_btn)
 
@@ -153,8 +167,8 @@ class MainWindow(QMainWindow):
         # Right content area
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(18, 16, 18, 12)
-        right_layout.setSpacing(12)
+        right_layout.setContentsMargins(20, 16, 20, 12)
+        right_layout.setSpacing(14)
 
         # Top toolbar
         toolbar = QHBoxLayout()
@@ -164,7 +178,7 @@ class MainWindow(QMainWindow):
         add_btn.setObjectName("PrimaryBtn")
         add_btn.clicked.connect(self._on_add_creator)
 
-        check_all_btn = QPushButton("立即检查全部")
+        check_all_btn = QPushButton("↻ 立即检查全部")
         check_all_btn.clicked.connect(self._on_check_all)
 
         login_xhs_btn = QPushButton("登录小红书")
@@ -181,17 +195,90 @@ class MainWindow(QMainWindow):
         right_layout.addLayout(toolbar)
 
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_creators_page())
         self.stack.addWidget(self._build_updates_page())
+        self.stack.addWidget(self._build_creators_page())
+        self.stack.addWidget(self._build_downloads_page())
         self.stack.addWidget(self._build_logs_page())
         self.stack.addWidget(self._build_settings_page())
-        self.stack.setCurrentIndex(1)
+        self.stack.setCurrentIndex(0)
         right_layout.addWidget(self.stack, 1)
 
         main_layout.addWidget(right_panel, 1)
 
         self.status_label = QLabel("状态：空闲")
         self.statusBar().addWidget(self.status_label, 1)
+
+    def _make_kpi_card(self, label_text: str) -> tuple[QFrame, QLabel]:
+        card = QFrame()
+        card.setObjectName("KpiCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+        val = QLabel("0")
+        val.setObjectName("KpiValue")
+        lbl = QLabel(label_text)
+        lbl.setObjectName("KpiLabel")
+        lay.addWidget(val)
+        lay.addWidget(lbl)
+        return card, val
+
+    def _build_updates_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        # KPI overview strip
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(12)
+        c1, self.kpi_creators = self._make_kpi_card("监控博主")
+        c2, self.kpi_today = self._make_kpi_card("今日新动态")
+        c3, self.kpi_unread = self._make_kpi_card("未读动态")
+        c4, self.kpi_downloaded = self._make_kpi_card("已下载作品")
+        for c in (c1, c2, c3, c4):
+            kpi_row.addWidget(c, 1)
+        layout.addLayout(kpi_row)
+
+        # Filter bar
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(8)
+        self.platform_filter = QComboBox()
+        self.platform_filter.addItem("全部平台", "all")
+        for key, info in PLATFORMS.items():
+            self.platform_filter.addItem(info["label"], key)
+        self.platform_filter.currentIndexChanged.connect(self.refresh_updates_feed)
+
+        self.feed_group_filter = QComboBox()
+        self.feed_group_filter.currentIndexChanged.connect(self.refresh_updates_feed)
+
+        self.unread_only_check = QCheckBox("仅看未读")
+        self.unread_only_check.toggled.connect(self.refresh_updates_feed)
+
+        mark_all_btn = QPushButton("全部标为已读")
+        mark_all_btn.clicked.connect(self._on_mark_all_read)
+
+        filter_bar.addWidget(QLabel("平台："))
+        filter_bar.addWidget(self.platform_filter)
+        filter_bar.addWidget(QLabel("分组："))
+        filter_bar.addWidget(self.feed_group_filter)
+        filter_bar.addWidget(self.unread_only_check)
+        filter_bar.addStretch()
+        filter_bar.addWidget(mark_all_btn)
+        layout.addLayout(filter_bar)
+
+        self.feed_scroll = QScrollArea()
+        self.feed_scroll.setObjectName("FeedScroll")
+        self.feed_scroll.setWidgetResizable(True)
+
+        self.feed_container = QWidget()
+        self.feed_container.setObjectName("FeedContainer")
+        self.feed_grid = QGridLayout(self.feed_container)
+        self.feed_grid.setContentsMargins(2, 2, 10, 10)
+        self.feed_grid.setSpacing(14)
+        self.feed_scroll.setWidget(self.feed_container)
+
+        layout.addWidget(self.feed_scroll, 1)
+        return page
 
     def _build_creators_page(self) -> QWidget:
         page = QWidget()
@@ -239,50 +326,33 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.creators_table)
         return page
 
-    def _build_updates_page(self) -> QWidget:
+    def _build_downloads_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        filter_bar = QHBoxLayout()
-        filter_bar.setSpacing(8)
-        self.platform_filter = QComboBox()
-        self.platform_filter.addItem("全部平台", "all")
-        for key, info in PLATFORMS.items():
-            self.platform_filter.addItem(info["label"], key)
-        self.platform_filter.currentIndexChanged.connect(self.refresh_updates_feed)
+        top = QHBoxLayout()
+        self.dl_dir_info = QLabel("已下载到本地的视频与图集作品（支持直接软件内回放）")
+        self.dl_dir_info.setObjectName("CardMeta")
+        open_root_btn = QPushButton("📂 打开下载根目录")
+        open_root_btn.clicked.connect(self._on_open_download_root)
+        top.addWidget(self.dl_dir_info)
+        top.addStretch()
+        top.addWidget(open_root_btn)
+        layout.addLayout(top)
 
-        self.feed_group_filter = QComboBox()
-        self.feed_group_filter.currentIndexChanged.connect(self.refresh_updates_feed)
+        self.dl_scroll = QScrollArea()
+        self.dl_scroll.setObjectName("FeedScroll")
+        self.dl_scroll.setWidgetResizable(True)
 
-        self.unread_only_check = QCheckBox("仅看未读")
-        self.unread_only_check.toggled.connect(self.refresh_updates_feed)
-
-        mark_all_btn = QPushButton("全部标为已读")
-        mark_all_btn.clicked.connect(self._on_mark_all_read)
-
-        filter_bar.addWidget(QLabel("平台："))
-        filter_bar.addWidget(self.platform_filter)
-        filter_bar.addWidget(QLabel("分组："))
-        filter_bar.addWidget(self.feed_group_filter)
-        filter_bar.addWidget(self.unread_only_check)
-        filter_bar.addStretch()
-        filter_bar.addWidget(mark_all_btn)
-        layout.addLayout(filter_bar)
-
-        self.feed_scroll = QScrollArea()
-        self.feed_scroll.setObjectName("FeedScroll")
-        self.feed_scroll.setWidgetResizable(True)
-
-        self.feed_container = QWidget()
-        self.feed_container.setObjectName("FeedContainer")
-        self.feed_layout = QVBoxLayout(self.feed_container)
-        self.feed_layout.setContentsMargins(2, 2, 8, 8)
-        self.feed_layout.setSpacing(10)
-        self.feed_scroll.setWidget(self.feed_container)
-
-        layout.addWidget(self.feed_scroll, 1)
+        self.dl_container = QWidget()
+        self.dl_container.setObjectName("FeedContainer")
+        self.dl_grid = QGridLayout(self.dl_container)
+        self.dl_grid.setContentsMargins(2, 2, 10, 10)
+        self.dl_grid.setSpacing(14)
+        self.dl_scroll.setWidget(self.dl_container)
+        layout.addWidget(self.dl_scroll, 1)
         return page
 
     def _build_logs_page(self) -> QWidget:
@@ -292,7 +362,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("实时运行与抓取日志"))
+        top.addWidget(QLabel("实时运行、解析与下载日志"))
         top.addStretch()
         clear_btn = QPushButton("清空日志")
         clear_btn.clicked.connect(lambda: self.log_view.clear())
@@ -313,7 +383,7 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("Card")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(20, 20, 20, 20)
+        card_layout.setContentsMargins(22, 22, 22, 22)
         card_layout.setSpacing(14)
 
         form = QFormLayout()
@@ -327,6 +397,13 @@ class MainWindow(QMainWindow):
         self.interval_spin.setRange(3, 1440)
         self.interval_spin.setSuffix(" 分钟")
 
+        dl_row = QHBoxLayout()
+        self.download_dir_edit = QLineEdit()
+        browse_dl_btn = QPushButton("选择目录...")
+        browse_dl_btn.clicked.connect(self._on_browse_download_dir)
+        dl_row.addWidget(self.download_dir_edit, 1)
+        dl_row.addWidget(browse_dl_btn)
+
         self.browser_combo = QComboBox()
         self.browser_combo.addItem("Microsoft Edge（Win11 内置，推荐）", "msedge")
         self.browser_combo.addItem("Google Chrome（本机已安装）", "chrome")
@@ -338,13 +415,14 @@ class MainWindow(QMainWindow):
 
         form.addRow("界面主题：", self.theme_combo)
         form.addRow("全局检查间隔：", self.interval_spin)
+        form.addRow("作品下载目录：", dl_row)
         form.addRow("浏览器内核：", self.browser_combo)
         form.addRow("抓取模式：", self.headless_check)
         form.addRow("消息提醒：", self.notify_check)
         form.addRow("托盘常驻：", self.tray_check)
         card_layout.addLayout(form)
 
-        path_label = QLabel(f"本地数据、登录态与封面缓存目录：{get_data_dir()}")
+        path_label = QLabel(f"本地数据、登录态与播放缓存目录：{get_data_dir()}")
         path_label.setObjectName("MutedText")
         path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         card_layout.addWidget(path_label)
@@ -366,10 +444,11 @@ class MainWindow(QMainWindow):
         self._current_theme = "dark" if theme == "dark" else "light"
         QApplication.instance().setStyleSheet(get_qss(self._current_theme))
         self.theme_toggle_btn.setText(
-            "切换浅色模式" if self._current_theme == "dark" else "切换深色模式"
+            "☀ 切换浅色模式" if self._current_theme == "dark" else "🌙 切换深色模式"
         )
-        if hasattr(self, "feed_layout"):
+        if hasattr(self, "feed_grid"):
             self.refresh_updates_feed()
+            self.refresh_downloads_feed()
         if hasattr(self, "login_status_labels"):
             self._refresh_login_badges()
 
@@ -414,19 +493,27 @@ class MainWindow(QMainWindow):
         self.worker.data_updated.connect(self._on_data_updated)
         self.worker.new_posts_batch.connect(self._on_new_posts_batch)
         self.worker.login_finished.connect(self._on_login_finished)
+        self.worker.media_ready.connect(self._on_media_ready)
+        self.worker.media_failed.connect(self._on_media_failed)
         self.worker.start()
 
-        # Check every 60s for creators whose individual/global interval is due
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self._on_timer_tick)
         self.poll_timer.start(60 * 1000)
 
     # ---- Data Refresh ----
-    def _update_unread_badge(self) -> None:
-        cnt = self.db.get_unread_count()
-        item = self.nav_list.item(1)
+    def _refresh_kpi_cards(self) -> None:
+        stats = self.db.get_dashboard_stats()
+        self.kpi_creators.setText(str(stats["creators"]))
+        self.kpi_today.setText(str(stats["today"]))
+        self.kpi_unread.setText(str(stats["unread"]))
+        self.kpi_downloaded.setText(str(stats["downloaded"]))
+
+        item = self.nav_list.item(0)
         if item:
-            item.setText(f"最新动态 ({cnt})" if cnt > 0 else "最新动态")
+            item.setText(
+                f"✦  最新动态 ({stats['unread']})" if stats["unread"] > 0 else "✦  最新动态"
+            )
 
     def _refresh_login_badges(self) -> None:
         statuses = self.db.get_platform_statuses()
@@ -459,6 +546,65 @@ class MainWindow(QMainWindow):
             idx = combo.findData(prev)
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             combo.blockSignals(False)
+
+    def _populate_card_grid(self, grid: QGridLayout, container: QWidget, rows: List[Dict], empty_text: str) -> None:
+        while grid.count():
+            child = grid.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not rows:
+            empty_lbl = QLabel(empty_text)
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_lbl.setObjectName("CardMeta")
+            empty_lbl.setStyleSheet("padding: 70px 20px; font-size: 13px;")
+            grid.addWidget(empty_lbl, 0, 0, 1, 2)
+            return
+
+        cols = 2
+        for idx, item in enumerate(rows):
+            card = PostCard(item, theme=self._current_theme, parent=container)
+            card.play_requested.connect(self._on_request_play)
+            card.download_requested.connect(self._on_request_download)
+            card.open_local_requested.connect(open_path_in_explorer)
+            r, c = divmod(idx, cols)
+            grid.addWidget(card, r, c)
+
+            cover_url = item.get("cover_url", "")
+            if cover_url:
+                local_path = self.thumb_loader.request(cover_url, item.get("platform", ""))
+                if local_path:
+                    card.set_thumbnail(local_path)
+                else:
+                    self._cards_by_url.setdefault(cover_url, []).append(card)
+
+        for c in range(cols):
+            grid.setColumnStretch(c, 1)
+        grid.setRowStretch((len(rows) + cols - 1) // cols, 1)
+
+    def refresh_updates_feed(self) -> None:
+        self._cards_by_url.clear()
+        platform = self.platform_filter.currentData() or "all"
+        group_name = self.feed_group_filter.currentData() or "all"
+        unread_only = self.unread_only_check.isChecked()
+        rows = self.db.list_updates(platform=platform, group_name=group_name, unread_only=unread_only)
+        self._populate_card_grid(
+            self.feed_grid,
+            self.feed_container,
+            rows,
+            "暂无符合条件的动态。\n点击左上角「+ 添加博主」或「立即检查全部」开始监控。",
+        )
+        self._refresh_kpi_cards()
+
+    def refresh_downloads_feed(self) -> None:
+        rows = self.db.list_updates(downloaded_only=True, limit=120)
+        self._populate_card_grid(
+            self.dl_grid,
+            self.dl_container,
+            rows,
+            "还没有已下载的作品。\n在「最新动态」卡片上点击「⬇ 下载」即可保存到本地。",
+        )
 
     def refresh_creators_table(self) -> None:
         group_name = self.creator_group_filter.currentData() or "all"
@@ -520,48 +666,7 @@ class MainWindow(QMainWindow):
             self.creators_table.setCellWidget(row_idx, 7, action_widget)
             self.creators_table.setRowHeight(row_idx, 38)
 
-        self._update_unread_badge()
-
-    def refresh_updates_feed(self) -> None:
-        # Clear existing card widgets
-        while self.feed_layout.count():
-            child = self.feed_layout.takeAt(0)
-            w = child.widget()
-            if w is not None:
-                w.deleteLater()
-        self._cards_by_url.clear()
-
-        platform = self.platform_filter.currentData() or "all"
-        group_name = self.feed_group_filter.currentData() or "all"
-        unread_only = self.unread_only_check.isChecked()
-        rows = self.db.list_updates(platform=platform, group_name=group_name, unread_only=unread_only)
-
-        if not rows:
-            empty_lbl = QLabel("暂无符合条件的动态。\n点击左上角「+ 添加博主」或「立即检查全部」开始监控。")
-            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_lbl.setObjectName("CardMeta")
-            empty_lbl.setStyleSheet("padding: 60px 20px; font-size: 13px;")
-            self.feed_layout.addWidget(empty_lbl)
-            self.feed_layout.addStretch()
-            self._update_unread_badge()
-            return
-
-        for item in rows:
-            card = PostCard(item, theme=self._current_theme, parent=self.feed_container)
-            card.detail_requested.connect(self._on_open_post_detail)
-            card.open_window_requested.connect(self._on_open_post_window)
-            self.feed_layout.addWidget(card)
-
-            cover_url = item.get("cover_url", "")
-            if cover_url:
-                local_path = self.thumb_loader.request(cover_url, item.get("platform", ""))
-                if local_path:
-                    card.set_thumbnail(local_path)
-                else:
-                    self._cards_by_url.setdefault(cover_url, []).append(card)
-
-        self.feed_layout.addStretch()
-        self._update_unread_badge()
+        self._refresh_kpi_cards()
 
     def _on_thumb_loaded(self, url: str, local_path: str) -> None:
         cards = self._cards_by_url.pop(url, [])
@@ -577,6 +682,7 @@ class MainWindow(QMainWindow):
         if t_idx >= 0:
             self.theme_combo.setCurrentIndex(t_idx)
         self.interval_spin.setValue(int(settings.get("check_interval_min", "15")))
+        self.download_dir_edit.setText(settings.get("download_dir", str(get_default_download_dir())))
         idx = self.browser_combo.findData(settings.get("browser_channel", "msedge"))
         if idx >= 0:
             self.browser_combo.setCurrentIndex(idx)
@@ -584,15 +690,61 @@ class MainWindow(QMainWindow):
         self.notify_check.setChecked(settings.get("notify_enabled", "1") == "1")
         self.tray_check.setChecked(settings.get("minimize_to_tray", "1") == "1")
 
-    # ---- Slots & Actions ----
+    # ---- Playback & Download Slots ----
+    def _on_request_play(self, item: Dict) -> None:
+        self.db.mark_update_read(item["id"])
+        self._refresh_kpi_cards()
+        self.status_label.setText(f"状态：正在解析并缓冲媒体以在软件内播放 — {item.get('title', '')[:24]}...")
+        self.worker.enqueue_media_fetch(item["id"], "play")
+
+    def _on_request_download(self, item: Dict) -> None:
+        self.status_label.setText(f"状态：正在下载作品到本地 — {item.get('title', '')[:24]}...")
+        self.worker.enqueue_media_fetch(item["id"], "download")
+
+    def _on_media_ready(
+        self, update_id: int, mode: str, media_type: str, files: List[str], saved_path: str
+    ) -> None:
+        item = self.db.get_update(update_id)
+        if not item:
+            return
+        if mode == "play":
+            dlg = MediaPlayerDialog(
+                item=item,
+                media_type=media_type,
+                files=files,
+                on_download_requested=self._on_request_download,
+                parent=self,
+            )
+            dlg.exec()
+            self.refresh_updates_feed()
+            self.refresh_downloads_feed()
+        else:
+            self.refresh_updates_feed()
+            self.refresh_downloads_feed()
+            reply = QMessageBox.information(
+                self,
+                "下载完成",
+                f"作品已保存到本地：\n{saved_path}\n\n是否立即打开所在文件夹？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                open_path_in_explorer(saved_path)
+
+    def _on_media_failed(self, _update_id: int, mode: str, error_msg: str) -> None:
+        action = "软件内播放" if mode == "play" else "下载"
+        QMessageBox.warning(self, f"{action}失败", error_msg)
+
+    # ---- Navigation & CRUD Slots ----
     def _on_nav_changed(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
         if idx == 0:
             self._refresh_group_filters()
-            self.refresh_creators_table()
+            self.refresh_updates_feed()
         elif idx == 1:
             self._refresh_group_filters()
-            self.refresh_updates_feed()
+            self.refresh_creators_table()
+        elif idx == 2:
+            self.refresh_downloads_feed()
 
     def _on_add_creator(self) -> None:
         dlg = AddCreatorDialog(self, existing_groups=self.db.list_groups())
@@ -636,6 +788,7 @@ class MainWindow(QMainWindow):
             self._refresh_group_filters()
             self.refresh_creators_table()
             self.refresh_updates_feed()
+            self.refresh_downloads_feed()
 
     def _on_import_creators(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -673,6 +826,18 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "导出失败", f"保存文件失败：{exc}")
 
+    def _on_browse_download_dir(self) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self, "选择作品下载保存目录", self.download_dir_edit.text() or str(get_default_download_dir())
+        )
+        if directory:
+            self.download_dir_edit.setText(directory)
+
+    def _on_open_download_root(self) -> None:
+        dl_dir = self.db.get_settings().get("download_dir", str(get_default_download_dir()))
+        Path(dl_dir).mkdir(parents=True, exist_ok=True)
+        open_path_in_explorer(dl_dir)
+
     def _on_check_all(self) -> None:
         self.worker.enqueue_check_all()
 
@@ -693,28 +858,6 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "登录提示", message)
 
-    def _on_open_post_detail(self, item: Dict) -> None:
-        self.db.mark_update_read(item["id"])
-        cover_url = item.get("cover_url", "")
-        thumb_path = str(get_cached_thumb_path(cover_url)) if cover_url else ""
-        dlg = PostDetailDialog(
-            item=item,
-            thumb_path=thumb_path if thumb_path and Path(thumb_path).exists() else "",
-            on_open_window=self._on_open_post_window,
-            parent=self,
-        )
-        dlg.exec()
-        self.refresh_updates_feed()
-        self.refresh_creators_table()
-
-    def _on_open_post_window(self, item: Dict) -> None:
-        url = item.get("post_url", "")
-        if url:
-            open_in_app_window(url)
-        self.db.mark_update_read(item["id"])
-        self.refresh_updates_feed()
-        self.refresh_creators_table()
-
     def _on_mark_all_read(self) -> None:
         self.db.mark_all_read()
         self.refresh_updates_feed()
@@ -722,10 +865,13 @@ class MainWindow(QMainWindow):
 
     def _on_save_settings(self) -> None:
         new_theme = self.theme_combo.currentData()
+        dl_dir = self.download_dir_edit.text().strip() or str(get_default_download_dir())
+        Path(dl_dir).mkdir(parents=True, exist_ok=True)
         self.db.save_settings(
             {
                 "theme": new_theme,
                 "check_interval_min": str(self.interval_spin.value()),
+                "download_dir": dl_dir,
                 "browser_channel": self.browser_combo.currentData(),
                 "headless": "1" if self.headless_check.isChecked() else "0",
                 "notify_enabled": "1" if self.notify_check.isChecked() else "0",
@@ -733,7 +879,7 @@ class MainWindow(QMainWindow):
             }
         )
         self._apply_theme(new_theme)
-        QMessageBox.information(self, "设置已保存", "新的监控与界面设置已立即生效。")
+        QMessageBox.information(self, "设置已保存", "新的监控、下载与界面设置已立即生效。")
 
     def _on_status_changed(self, text: str) -> None:
         self.status_label.setText(f"状态：{text}")
@@ -745,8 +891,10 @@ class MainWindow(QMainWindow):
     def _on_data_updated(self) -> None:
         self._refresh_group_filters()
         self._refresh_login_badges()
+        self._refresh_kpi_cards()
         self.refresh_creators_table()
         self.refresh_updates_feed()
+        self.refresh_downloads_feed()
 
     def _on_new_posts_batch(self, posts: List[Dict[str, str]]) -> None:
         settings = self.db.get_settings()
@@ -765,11 +913,8 @@ class MainWindow(QMainWindow):
         self.tray.showMessage(title, body, self.app_icon, 8000)
 
     def _on_tray_message_clicked(self) -> None:
-        if self._last_notified_url:
-            open_in_app_window(self._last_notified_url)
-        else:
-            self._restore_window()
-            self.nav_list.setCurrentRow(1)
+        self._restore_window()
+        self.nav_list.setCurrentRow(0)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

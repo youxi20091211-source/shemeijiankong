@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -8,6 +9,10 @@ from app.config import DEFAULT_SETTINGS, PLATFORMS, get_db_path
 
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _today_prefix() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
 
 
 def _parse_time(value: str) -> Optional[datetime]:
@@ -58,6 +63,10 @@ class Database:
                     post_url TEXT NOT NULL,
                     cover_url TEXT DEFAULT '',
                     published_hint TEXT DEFAULT '',
+                    media_type TEXT DEFAULT 'unknown',
+                    video_url TEXT DEFAULT '',
+                    image_urls TEXT DEFAULT '[]',
+                    local_media_path TEXT DEFAULT '',
                     detected_at TEXT NOT NULL,
                     is_read INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(creator_id, post_id),
@@ -90,19 +99,40 @@ class Database:
                 )
 
     def _migrate_schema(self) -> None:
-        """Upgrade v1.x databases seamlessly without losing existing data."""
+        """Upgrade v1.x / v2.x databases seamlessly without losing existing data."""
         with self._connect() as conn:
-            cols = {
+            creator_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(creators)").fetchall()
             }
-            if "group_name" not in cols:
+            if "group_name" not in creator_cols:
                 conn.execute(
                     "ALTER TABLE creators ADD COLUMN group_name TEXT NOT NULL DEFAULT '默认分组'"
                 )
-            if "check_interval_min" not in cols:
+            if "check_interval_min" not in creator_cols:
                 conn.execute(
                     "ALTER TABLE creators ADD COLUMN check_interval_min INTEGER NOT NULL DEFAULT 0"
+                )
+
+            update_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(updates)").fetchall()
+            }
+            if "media_type" not in update_cols:
+                conn.execute(
+                    "ALTER TABLE updates ADD COLUMN media_type TEXT DEFAULT 'unknown'"
+                )
+            if "video_url" not in update_cols:
+                conn.execute(
+                    "ALTER TABLE updates ADD COLUMN video_url TEXT DEFAULT ''"
+                )
+            if "image_urls" not in update_cols:
+                conn.execute(
+                    "ALTER TABLE updates ADD COLUMN image_urls TEXT DEFAULT '[]'"
+                )
+            if "local_media_path" not in update_cols:
+                conn.execute(
+                    "ALTER TABLE updates ADD COLUMN local_media_path TEXT DEFAULT ''"
                 )
 
     # ---- Settings ----
@@ -122,6 +152,25 @@ class Database:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (key, str(value)),
                 )
+
+    # ---- Dashboard Stats ----
+    def get_dashboard_stats(self) -> Dict[str, int]:
+        today_like = f"{_today_prefix()}%"
+        with self._connect() as conn:
+            creators_total = conn.execute("SELECT COUNT(*) FROM creators").fetchone()[0]
+            unread_total = conn.execute("SELECT COUNT(*) FROM updates WHERE is_read = 0").fetchone()[0]
+            today_total = conn.execute(
+                "SELECT COUNT(*) FROM updates WHERE detected_at LIKE ?", (today_like,)
+            ).fetchone()[0]
+            downloaded_total = conn.execute(
+                "SELECT COUNT(*) FROM updates WHERE local_media_path != ''"
+            ).fetchone()[0]
+        return {
+            "creators": int(creators_total),
+            "unread": int(unread_total),
+            "today": int(today_total),
+            "downloaded": int(downloaded_total),
+        }
 
     # ---- Platform Login Status ----
     def set_platform_status(self, platform: str, status: str, note: str = "") -> None:
@@ -185,7 +234,6 @@ class Database:
         return [dict(r) for r in rows]
 
     def get_due_creators(self, global_interval_min: int) -> List[Dict[str, Any]]:
-        """Return enabled creators whose own (or global) check interval has elapsed."""
         now = datetime.now()
         due: List[Dict[str, Any]] = []
         for creator in self.list_creators():
@@ -255,7 +303,6 @@ class Database:
             conn.execute("DELETE FROM creators WHERE id = ?", (creator_id,))
 
     def export_creators(self) -> List[Dict[str, Any]]:
-        """Export portable list of creators for JSON backup."""
         rows = self.list_creators()
         return [
             {
@@ -270,7 +317,6 @@ class Database:
         ]
 
     def import_creators(self, items: List[Dict[str, Any]]) -> Dict[str, int]:
-        """Import creators from JSON list, skipping duplicates by profile_url."""
         added = 0
         skipped = 0
         for item in items:
@@ -322,31 +368,36 @@ class Database:
 
     # ---- Updates ----
     def save_posts(
-        self, creator_id: int, posts: List[Dict[str, str]], mark_as_read: bool = False
+        self, creator_id: int, posts: List[Dict[str, Any]], mark_as_read: bool = False
     ) -> List[Dict[str, Any]]:
-        """Insert unseen posts and return the newly inserted ones."""
         inserted: List[Dict[str, Any]] = []
         now = _now_str()
         is_read_val = 1 if mark_as_read else 0
 
         with self._connect() as conn:
             for post in posts:
-                post_id = post["post_id"].strip()
+                post_id = str(post["post_id"]).strip()
                 if not post_id:
                     continue
+                img_urls = post.get("image_urls") or []
+                img_json = json.dumps(img_urls, ensure_ascii=False) if isinstance(img_urls, list) else str(img_urls)
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO updates
-                    (creator_id, post_id, title, post_url, cover_url, published_hint, detected_at, is_read)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (creator_id, post_id, title, post_url, cover_url, published_hint,
+                     media_type, video_url, image_urls, detected_at, is_read)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         creator_id,
                         post_id,
-                        post.get("title", "（无标题）").strip() or "（无标题）",
-                        post.get("post_url", "").strip(),
-                        post.get("cover_url", "").strip(),
-                        post.get("published_hint", "").strip(),
+                        str(post.get("title", "（无标题）")).strip() or "（无标题）",
+                        str(post.get("post_url", "")).strip(),
+                        str(post.get("cover_url", "")).strip(),
+                        str(post.get("published_hint", "")).strip(),
+                        str(post.get("media_type", "unknown")).strip() or "unknown",
+                        str(post.get("video_url", "")).strip(),
+                        img_json,
                         now,
                         is_read_val,
                     ),
@@ -357,19 +408,61 @@ class Database:
                             "id": cur.lastrowid,
                             "creator_id": creator_id,
                             "post_id": post_id,
-                            "title": post.get("title", "（无标题）").strip() or "（无标题）",
-                            "post_url": post.get("post_url", "").strip(),
-                            "cover_url": post.get("cover_url", "").strip(),
+                            "title": str(post.get("title", "（无标题）")).strip() or "（无标题）",
+                            "post_url": str(post.get("post_url", "")).strip(),
+                            "cover_url": str(post.get("cover_url", "")).strip(),
                             "detected_at": now,
                         }
                     )
         return inserted
+
+    def get_update(self, update_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT u.*, c.name AS creator_name, c.platform AS platform, c.group_name AS group_name
+                FROM updates u
+                JOIN creators c ON c.id = u.creator_id
+                WHERE u.id = ?
+                """,
+                (update_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_post_media(
+        self,
+        update_id: int,
+        media_type: str = "",
+        video_url: str = "",
+        image_urls: Optional[List[str]] = None,
+        local_media_path: Optional[str] = None,
+    ) -> None:
+        fields = []
+        params: List[Any] = []
+        if media_type:
+            fields.append("media_type = ?")
+            params.append(media_type)
+        if video_url:
+            fields.append("video_url = ?")
+            params.append(video_url)
+        if image_urls is not None:
+            fields.append("image_urls = ?")
+            params.append(json.dumps(image_urls, ensure_ascii=False))
+        if local_media_path is not None:
+            fields.append("local_media_path = ?")
+            params.append(local_media_path)
+        if not fields:
+            return
+        params.append(update_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE updates SET {', '.join(fields)} WHERE id = ?", params)
 
     def list_updates(
         self,
         platform: str = "all",
         group_name: str = "all",
         unread_only: bool = False,
+        downloaded_only: bool = False,
         limit: int = 120,
     ) -> List[Dict[str, Any]]:
         clauses = []
@@ -382,6 +475,8 @@ class Database:
             params.append(group_name)
         if unread_only:
             clauses.append("u.is_read = 0")
+        if downloaded_only:
+            clauses.append("u.local_media_path != ''")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
